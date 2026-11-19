@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync/atomic"
 
 	flags "github.com/jessevdk/go-flags"
 	"github.com/lightningnetwork/lnd"
@@ -17,9 +16,9 @@ import (
 	"google.golang.org/grpc"
 )
 
-// lndStarted will be used atomically to ensure only a single lnd instance is
-// attempted to be started at once.
-var lndStarted int32
+// lndInstance ensures only a single lnd instance is started at once, and
+// tracks when that instance has fully exited.
+var lndInstance = newInstanceTracker()
 
 // Start starts lnd in a new goroutine.
 //
@@ -37,7 +36,8 @@ func Start(extraArgs string, rpcReady Callback) {
 	// We only support a single lnd instance at a time (singleton) for now,
 	// so we make sure to return immediately if it has already been
 	// started.
-	if !atomic.CompareAndSwapInt32(&lndStarted, 0, 1) {
+	release, ok := lndInstance.claim()
+	if !ok {
 		err := errors.New("lnd already started")
 		rpcReady.OnError(err)
 		return
@@ -70,7 +70,7 @@ func Start(extraArgs string, rpcReady Callback) {
 	// Hook interceptor for os signals.
 	shutdownInterceptor, err := signal.Intercept()
 	if err != nil {
-		atomic.StoreInt32(&lndStarted, 0)
+		release()
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		rpcReady.OnError(err)
 		return
@@ -80,7 +80,7 @@ func Start(extraArgs string, rpcReady Callback) {
 	// line options. This function will also set up logging properly.
 	loadedConfig, err := lnd.LoadConfig(shutdownInterceptor)
 	if err != nil {
-		atomic.StoreInt32(&lndStarted, 0)
+		release()
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		rpcReady.OnError(err)
 		return
@@ -106,7 +106,10 @@ func Start(extraArgs string, rpcReady Callback) {
 	// Call the "real" main in a nested manner so the defers will properly
 	// be executed in the case of a graceful shutdown.
 	go func() {
-		defer atomic.StoreInt32(&lndStarted, 0)
+		// Registered first so it runs last: the instance only counts
+		// as exited once lnd.Main and every other deferred cleanup in
+		// this goroutine are done.
+		defer release()
 		defer close(quit)
 
 		if err := lnd.Main(
@@ -154,5 +157,25 @@ func Start(extraArgs string, rpcReady Callback) {
 		}
 
 		rpcReady.OnResponse([]byte{})
+	}()
+}
+
+// IsRunning reports whether the lnd instance started with Start is still
+// running. It stays true after StopDaemon returns, until lnd has fully shut
+// down, and turns false if lnd exits on its own.
+func IsRunning() bool {
+	return lndInstance.isRunning()
+}
+
+// WaitForShutdown calls callback.OnResponse once the lnd instance started with
+// Start has fully shut down, so Start can be called again. If no instance is
+// running, the callback is called right away. It does not request a shutdown
+// itself; use StopDaemon for that.
+func WaitForShutdown(callback Callback) {
+	exited := lndInstance.exitedChan()
+
+	go func() {
+		<-exited
+		callback.OnResponse([]byte{})
 	}()
 }
