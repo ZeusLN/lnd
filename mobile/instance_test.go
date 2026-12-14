@@ -1,6 +1,9 @@
 package lndmobile
 
 import (
+	"errors"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -114,5 +117,32 @@ func TestInstanceTrackerClaimAfterExitSignal(t *testing.T) {
 
 	if !<-claimedAfterExit {
 		t.Fatal("claim refused right after the exit signal")
+	}
+}
+
+func TestWithExtraArgsRestoresArgs(t *testing.T) {
+	original := os.Args
+	t.Cleanup(func() {
+		os.Args = original
+	})
+	os.Args = []string{"lnd"}
+
+	for _, fnErr := range []error{nil, errors.New("config error")} {
+		var seen []string
+		err := withExtraArgs([]string{"--a", "--b"}, func() error {
+			seen = append([]string(nil), os.Args...)
+			return fnErr
+		})
+		if !errors.Is(err, fnErr) {
+			t.Fatalf("got error %v, want %v", err, fnErr)
+		}
+
+		want := []string{"lnd", "--a", "--b"}
+		if strings.Join(seen, " ") != strings.Join(want, " ") {
+			t.Fatalf("os.Args during fn = %v, want %v", seen, want)
+		}
+		if len(os.Args) != 1 || os.Args[0] != "lnd" {
+			t.Fatalf("os.Args after fn = %v, want [lnd]", os.Args)
+		}
 	}
 }

@@ -1,6 +1,9 @@
 package lndmobile
 
-import "sync"
+import (
+	"os"
+	"sync"
+)
 
 // instanceTracker records whether the lnd instance started through Start is
 // still running, and lets callers wait until it has fully exited.
@@ -72,4 +75,21 @@ func (t *instanceTracker) exitedChan() <-chan struct{} {
 	defer t.mu.Unlock()
 
 	return t.exited
+}
+
+// withExtraArgs runs fn with extraArgs appended to os.Args, and restores the
+// original os.Args before it returns. os.Args is process-wide, so without the
+// restore every start would add its arguments to those of the previous ones.
+func withExtraArgs(extraArgs []string, fn func() error) error {
+	original := os.Args
+	defer func() {
+		os.Args = original
+	}()
+
+	args := make([]string, 0, len(original)+len(extraArgs))
+	args = append(args, original...)
+	args = append(args, extraArgs...)
+	os.Args = args
+
+	return fn()
 }

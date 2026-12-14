@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	flags "github.com/jessevdk/go-flags"
 	"github.com/lightningnetwork/lnd"
@@ -63,10 +64,6 @@ func Start(extraArgs string, rpcReady Callback) {
 		splitArgs = append(splitArgs, "--"+a)
 	}
 
-	// Add the extra arguments to os.Args, as that will be parsed in
-	// LoadConfig below.
-	os.Args = append(os.Args, splitArgs...)
-
 	// Hook interceptor for os signals.
 	shutdownInterceptor, err := signal.Intercept()
 	if err != nil {
@@ -76,10 +73,22 @@ func Start(extraArgs string, rpcReady Callback) {
 		return
 	}
 
+	// stopInterceptor shuts the interceptor down if it is still running and
+	// waits until a new one can be started. lnd.Main does not do this when
+	// it fails during startup, and without it the next Start would fail
+	// with "intercept already started".
+	stopInterceptor := func() {
+		shutdownInterceptor.RequestShutdown()
+		<-shutdownInterceptor.Done()
+	}
+
 	// Load the configuration, and parse the extra arguments as command
 	// line options. This function will also set up logging properly.
-	loadedConfig, err := lnd.LoadConfig(shutdownInterceptor)
+	// os.Args is only extended for the duration of the parsing, so the
+	// arguments of one start do not carry over to the next.
+	loadedConfig, err := loadConfigWithArgs(shutdownInterceptor, splitArgs)
 	if err != nil {
+		stopInterceptor()
 		release()
 		_, _ = fmt.Fprintln(os.Stderr, err)
 		rpcReady.OnError(err)
@@ -103,25 +112,35 @@ func Start(extraArgs string, rpcReady Callback) {
 	}
 	implCfg := loadedConfig.ImplementationConfig(shutdownInterceptor)
 
+	// readyCallbackDone lets the instance wait for the goroutine that
+	// reports RPC readiness, so no callback of this instance runs after it
+	// counts as exited.
+	var readyCallbackDone sync.WaitGroup
+	readyCallbackDone.Add(1)
+
 	// Call the "real" main in a nested manner so the defers will properly
 	// be executed in the case of a graceful shutdown.
 	go func() {
-		// Registered first so it runs last: the instance only counts
-		// as exited once lnd.Main and every other deferred cleanup in
-		// this goroutine are done.
-		defer release()
-		defer close(quit)
-
-		if err := lnd.Main(
+		err := lnd.Main(
 			loadedConfig, cfg, implCfg, shutdownInterceptor,
-		); err != nil {
+		)
+
+		// Only count the instance as exited once lnd.Main has returned,
+		// the interceptor can be started again and the readiness
+		// callback has finished. The startup error is reported after
+		// that, so a caller can retry Start straight away.
+		close(quit)
+		stopInterceptor()
+		readyCallbackDone.Wait()
+		release()
+
+		if err != nil {
 			if e, ok := err.(*flags.Error); ok &&
 				e.Type == flags.ErrHelp {
 			} else {
 				fmt.Fprintln(os.Stderr, err)
 			}
 			rpcReady.OnError(err)
-			return
 		}
 	}()
 
@@ -150,6 +169,8 @@ func Start(extraArgs string, rpcReady Callback) {
 	// Finally we start a go routine that will call the provided callback
 	// when the RPC server is ready to accept calls.
 	go func() {
+		defer readyCallbackDone.Done()
+
 		select {
 		case <-rpcListening:
 		case <-quit:
@@ -160,17 +181,37 @@ func Start(extraArgs string, rpcReady Callback) {
 	}()
 }
 
+// loadConfigWithArgs runs lnd.LoadConfig with extraArgs appended to os.Args,
+// and restores os.Args afterwards.
+func loadConfigWithArgs(interceptor signal.Interceptor,
+	extraArgs []string) (*lnd.Config, error) {
+
+	var cfg *lnd.Config
+	err := withExtraArgs(extraArgs, func() error {
+		var err error
+		cfg, err = lnd.LoadConfig(interceptor)
+		return err
+	})
+
+	return cfg, err
+}
+
 // IsRunning reports whether the lnd instance started with Start is still
 // running. It stays true after StopDaemon returns, until lnd has fully shut
-// down, and turns false if lnd exits on its own.
+// down and every callback of that instance has returned, and turns false if
+// lnd exits on its own.
 func IsRunning() bool {
 	return lndInstance.isRunning()
 }
 
-// WaitForShutdown calls callback.OnResponse once the lnd instance started with
-// Start has fully shut down, so Start can be called again. If no instance is
-// running, the callback is called right away. It does not request a shutdown
-// itself; use StopDaemon for that.
+// WaitForShutdown calls callback.OnResponse once the lnd instance that is
+// running when it is called has fully shut down. If no instance is running,
+// the callback is called right away. It does not request a shutdown itself;
+// use StopDaemon for that.
+//
+// It reports the exit of that one instance only. Another caller may start the
+// next instance before the callback runs, so callers that start lnd from
+// several places must serialize their starts.
 func WaitForShutdown(callback Callback) {
 	exited := lndInstance.exitedChan()
 
