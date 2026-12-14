@@ -111,6 +111,11 @@ type Interceptor struct {
 	// close this channel.
 	quit chan struct{}
 
+	// done is closed once the main interrupt handler has fully exited,
+	// after it has stopped catching signals and Intercept can be called
+	// again.
+	done chan struct{}
+
 	// Notifier handles sending shutdown notifications.
 	Notifier Notifier
 }
@@ -127,6 +132,7 @@ func Intercept() (Interceptor, error) {
 		shutdownChannel:        make(chan struct{}),
 		shutdownRequestChannel: make(chan struct{}),
 		quit:                   make(chan struct{}),
+		done:                   make(chan struct{}),
 	}
 
 	signalsToCatch := []os.Signal{
@@ -147,6 +153,9 @@ func Intercept() (Interceptor, error) {
 // callback registration.
 // It must be run as a goroutine.
 func (c *Interceptor) mainInterruptHandler() {
+	// Deferred first so it runs last: done is only closed once a new
+	// interceptor can be started.
+	defer close(c.done)
 	defer atomic.StoreInt32(&started, 0)
 	// isShutdown is a flag which is used to indicate whether or not
 	// the shutdown signal has already been received and hence any future
@@ -220,6 +229,15 @@ func (c *Interceptor) RequestShutdown() {
 	case c.shutdownRequestChannel <- struct{}{}:
 	case <-c.quit:
 	}
+}
+
+// Done returns a channel that is closed once the main interrupt handler has
+// fully exited and Intercept can be called again. Unlike ShutdownChannel, which
+// is closed while the handler is still cleaning up, Done is closed after that
+// cleanup. It must only be called on an Interceptor returned by Intercept
+// without an error.
+func (c *Interceptor) Done() <-chan struct{} {
+	return c.done
 }
 
 // ShutdownChannel returns the channel that will be closed once the main
