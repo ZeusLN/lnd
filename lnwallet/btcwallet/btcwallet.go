@@ -2551,6 +2551,16 @@ func (b *BtcWallet) RemoveDescendants(tx *wire.MsgTx) error {
 	return err
 }
 
+// Rescan rewinds the wallet's sync state to the given block height and
+// initiates a forward catch-up rescan.
+func (b *BtcWallet) Rescan(block *waddrmgr.BlockStamp) error {
+	if block == nil || block.Height < 0 {
+		return errors.New("invalid rescan start height")
+	}
+
+	return b.wallet.Resync(context.Background(), uint32(block.Height))
+}
+
 // CheckMempoolAcceptance checks the mempool acceptance of a tx via the managed
 // wallet's chain backend.
 func (b *BtcWallet) CheckMempoolAcceptance(tx *wire.MsgTx) error {

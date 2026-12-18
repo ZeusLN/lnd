@@ -364,6 +364,10 @@ func (w *mockWalletController) CheckMempoolAcceptance(tx *wire.MsgTx) error {
 	return nil
 }
 
+func (w *mockWalletController) Rescan(block *waddrmgr.BlockStamp) error {
+	return nil
+}
+
 // mockChainNotifier is a mock implementation of the ChainNotifier interface.
 type mockChainNotifier struct {
 	SpendChan chan *chainntnfs.SpendDetail

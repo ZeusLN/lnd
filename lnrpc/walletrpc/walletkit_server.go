@@ -200,6 +200,10 @@ var (
 			Entity: "onchain",
 			Action: "write",
 		}},
+		"/walletrpc.WalletKit/Rescan": {{
+			Entity: "onchain",
+			Action: "write",
+		}},
 		"/walletrpc.WalletKit/ListAccounts": {{
 			Entity: "onchain",
 			Action: "read",
@@ -2644,6 +2648,40 @@ func (w *WalletKit) FinalizePsbt(_ context.Context,
 	}, nil
 }
 
+// Rescan rewinds the wallet sync state to the requested start height and
+// rescans forward for transactions involving the wallet's addresses.
+func (w *WalletKit) Rescan(_ context.Context,
+	req *RescanRequest) (*RescanResponse, error) {
+
+	if req.StartHeight < 0 {
+		return nil, errors.New("start height must be non-negative")
+	}
+
+	hash, err := w.cfg.Chain.GetBlockHash(int64(req.StartHeight))
+	if err != nil {
+		return nil, err
+	}
+	header, err := w.cfg.Chain.GetBlockHeader(hash)
+	if err != nil {
+		return nil, err
+	}
+
+	block := &waddrmgr.BlockStamp{
+		Hash:      *hash,
+		Height:    req.StartHeight,
+		Timestamp: header.Timestamp,
+	}
+
+	err = w.cfg.Wallet.Rescan(block)
+	if err != nil {
+		return nil, err
+	}
+
+	return &RescanResponse{
+		Status: "ok",
+	}, nil
+}
+
 // marshalWalletAccount converts the properties of an account into its RPC
 // representation and returns its sort-order BIP-0032 account index.
 func marshalWalletAccount(internalScope waddrmgr.KeyScope,
@@ -3388,6 +3426,32 @@ func (w *WalletKit) ImportPublicKey(_ context.Context,
 
 	if err := w.cfg.Wallet.ImportPublicKey(pubKey, *addrType); err != nil {
 		return nil, err
+	}
+
+	if req.Rescan {
+		if req.BirthdayHeight < 0 {
+			return nil, errors.New(
+				"birthday height must be non-negative",
+			)
+		}
+
+		hash, err := w.cfg.Chain.GetBlockHash(int64(req.BirthdayHeight))
+		if err != nil {
+			return nil, err
+		}
+		header, err := w.cfg.Chain.GetBlockHeader(hash)
+		if err != nil {
+			return nil, err
+		}
+
+		birthdayBlock := &waddrmgr.BlockStamp{
+			Hash:      *hash,
+			Height:    req.BirthdayHeight,
+			Timestamp: header.Timestamp,
+		}
+		if err := w.cfg.Wallet.Rescan(birthdayBlock); err != nil {
+			return nil, err
+		}
 	}
 
 	return &ImportPublicKeyResponse{

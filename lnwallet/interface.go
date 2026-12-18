@@ -653,6 +653,10 @@ type WalletController interface {
 	// policies and returns an error if it cannot be accepted into the
 	// mempool.
 	CheckMempoolAcceptance(tx *wire.MsgTx) error
+
+	// Rescan rewinds the wallet's sync state to the given block and
+	// rescans forward for wallet transactions.
+	Rescan(block *waddrmgr.BlockStamp) error
 }
 
 // BlockChainIO is a dedicated source which will be used to obtain queries

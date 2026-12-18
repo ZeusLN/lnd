@@ -153,6 +153,11 @@ func (w *WalletController) ImportTaprootScript(
 	return nil, nil
 }
 
+// Rescan currently returns a dummy value.
+func (w *WalletController) Rescan(block *waddrmgr.BlockStamp) error {
+	return nil
+}
+
 // SendOutputs currently returns dummy values.
 func (w *WalletController) SendOutputs(fn.Set[wire.OutPoint], []*wire.TxOut,
 	chainfee.SatPerKWeight, int32, string, base.CoinSelectionStrategy) (
