@@ -256,3 +256,7 @@ replace github.com/lightninglabs/chantools => github.com/ZeusLN/chantools v0.14.
 
 // Mobile LNC perms: lit-terminal fork with zero-value mock Configs.
 replace github.com/lightninglabs/lightning-terminal => github.com/ZeusLN/lightning-terminal v0.10.5-alpha-zeus
+
+// Neutrino v0.18.1 fix: avoid recursive RLock deadlock in blockLocatorFromHash
+// during concurrent async header commits.
+replace github.com/lightninglabs/neutrino => github.com/ZeusLN/neutrino v0.18.1-zeus
