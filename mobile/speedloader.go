@@ -1,0 +1,1127 @@
+//go:build mobile
+// +build mobile
+
+package lndmobile
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"crypto/md5"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/ioutil"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/andybalholm/brotli"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcwallet/walletdb/bdb"
+	"github.com/gabstv/go-bsdiff/pkg/bspatch"
+	"github.com/lightningnetwork/lnd/channeldb"
+	graphdb "github.com/lightningnetwork/lnd/graph/db"
+	graphmig "github.com/lightningnetwork/lnd/graph/db/migration1"
+	migsqlc "github.com/lightningnetwork/lnd/graph/db/migration1/sqlc"
+	"github.com/lightningnetwork/lnd/graph/db/models"
+	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/lncfg"
+	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/sqldb"
+	"go.etcd.io/bbolt"
+)
+
+const (
+	directoryPattern = "data/graph/{{network}}/"
+)
+
+var (
+	ErrMissingPolicyError = errors.New("missing channel policy")
+	serviceRefCounter     referenceCountable
+	chanDB                *channeldb.DB
+	graphDB               *graphdb.ChannelGraph
+	bucketsToCopy         = map[string]struct{}{
+		"graph-edge": {},
+		"graph-node": {},
+	}
+	globalCtx    context.Context
+	cancelGlobal context.CancelFunc
+)
+
+type Logger struct {
+	file *os.File
+	mu   sync.Mutex // Ensures thread safety
+}
+
+func init() {
+	// Initialize the global context
+	globalCtx, cancelGlobal = context.WithCancel(context.Background())
+}
+
+func NewLogger(path string) (*Logger, error) {
+	logFile, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0777)
+	if err != nil {
+		return nil, err
+	}
+	return &Logger{file: logFile}, nil
+}
+
+func (l *Logger) Println(message string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err := l.file.WriteString(message + "\n")
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (l *Logger) Printf(format string, v ...interface{}) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err := l.file.WriteString(fmt.Sprintf(format, v...) + "\n")
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func (l *Logger) Close() error {
+	return l.file.Close()
+}
+
+func createService(workingDir string, log *Logger) (*channeldb.DB, *graphdb.ChannelGraph, error) {
+	var err error
+	graphDir := path.Join(workingDir, strings.Replace(directoryPattern, "{{network}}", "mainnet", -1))
+	log.Println("creating shared channeldb service.")
+
+	backend, err := kvdb.GetBoltBackend(&kvdb.BoltBackendConfig{
+		DBPath:         graphDir,
+		DBFileName:     "channel.db",
+		NoFreelistSync: false,
+		DBTimeout:      kvdb.DefaultDBTimeout,
+		ReadOnly:       false,
+	})
+	if err != nil {
+		log.Printf("unable to create kvdb backend: %v", err)
+		return nil, nil, err
+	}
+
+	chanDB, err := channeldb.CreateWithBackend(backend)
+	if err != nil {
+		log.Printf("unable to create channeldb: %v", err)
+		backend.Close()
+		return nil, nil, err
+	}
+
+	kvStore, err := graphdb.NewKVStore(backend)
+	if err != nil {
+		log.Printf("unable to create graphdb kv store: %v", err)
+		chanDB.Close()
+		backend.Close()
+		return nil, nil, err
+	}
+
+	graphDB, err := graphdb.NewChannelGraph(kvStore)
+	if err != nil {
+		log.Printf("unable to create graphdb: %v", err)
+		chanDB.Close()
+		backend.Close()
+		return nil, nil, err
+	}
+
+	log.Println("channeldb and graphdb were opened successfully")
+	return chanDB, graphDB, err
+}
+
+func release() error {
+	if graphDB != nil {
+		graphDB.Stop()
+	}
+	return chanDB.Close()
+}
+
+func newService(workingDir string, log *Logger) (db *channeldb.DB, graph *graphdb.ChannelGraph, rel refReleaseFunc, err error) {
+	chanDB, graphDB, err = createService(workingDir, log)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return chanDB, graphDB, release, err
+}
+
+func walkBucket(b *bbolt.Bucket, keypath [][]byte, k, v []byte, seq uint64, fn walkFunc, skip skipFunc, log *Logger) error {
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling walkBucket")
+		return globalCtx.Err()
+	default:
+		if skip != nil && skip(keypath, k, v) {
+			return nil
+		}
+		// Execute callback.
+		if err := fn(keypath, k, v, seq); err != nil {
+			return err
+		}
+		// If this is not a bucket then stop.
+		if v != nil {
+			return nil
+		}
+		// Iterate over each child key/value.
+		keypath = append(keypath, k)
+		return b.ForEach(func(k, v []byte) error {
+			if v == nil {
+				bkt := b.Bucket(k)
+				return walkBucket(bkt, keypath, k, nil, bkt.Sequence(), fn, skip, log)
+			}
+			return walkBucket(b, keypath, k, v, b.Sequence(), fn, skip, log)
+		})
+	}
+}
+
+func walk(db *bbolt.DB, walkFn walkFunc, skipFn skipFunc, log *Logger) error {
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling walk")
+		return globalCtx.Err()
+	default:
+		return db.View(func(tx *bbolt.Tx) error {
+			return tx.ForEach(func(name []byte, b *bbolt.Bucket) error {
+				return walkBucket(b, nil, name, nil, b.Sequence(), walkFn, skipFn, log)
+			})
+		})
+	}
+}
+
+// Merge copies from source to dest and ignoring items using the skip function.
+// It is different from Compact in that it tries to create a bucket only if not exists.
+func merge(tx *bbolt.Tx, src *bbolt.DB, skip skipFunc, log *Logger) error {
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling merge")
+		return globalCtx.Err()
+	default:
+		if err := walk(src, func(keys [][]byte, k, v []byte, seq uint64) error {
+			// Create bucket on the root transaction if this is the first level.
+			nk := len(keys)
+			if nk == 0 {
+				bkt, err := tx.CreateBucketIfNotExists(k)
+				if err != nil {
+					return err
+				}
+				if err := bkt.SetSequence(seq); err != nil {
+					return err
+				}
+				return nil
+			}
+			// Create buckets on subsequent levels, if necessary.
+			b := tx.Bucket(keys[0])
+			if nk > 1 {
+				for _, k := range keys[1:] {
+					b = b.Bucket(k)
+				}
+			}
+			// Fill the entire page for best compaction.
+			b.FillPercent = 1.0
+			// If there is no value then this is a bucket call.
+			if v == nil {
+				bkt, err := b.CreateBucketIfNotExists(k)
+				if err != nil {
+					return err
+				}
+				if err := bkt.SetSequence(seq); err != nil {
+					return err
+				}
+				return nil
+			}
+			// Otherwise treat it as a key/value pair.
+			return b.Put(k, v)
+		}, skip, log); err != nil {
+			return err
+		}
+		return nil
+	}
+}
+
+type walkFunc func(keys [][]byte, k, v []byte, seq uint64) error
+
+type skipFunc func(keys [][]byte, k, v []byte) bool
+
+func ourNode(ctx context.Context, graphDB *graphdb.ChannelGraph) (*models.Node, error) {
+	vg := graphdb.NewVersionedGraph(graphDB, lnwire.GossipVersion1)
+	node, err := vg.SourceNode(ctx)
+	if err == graphdb.ErrSourceNodeNotSet || err == graphdb.ErrGraphNotFound {
+		return nil, nil
+	}
+	return node, err
+}
+
+func ourData(ctx context.Context, graphDB *graphdb.ChannelGraph, ourNode *models.Node, log *Logger) (
+	[]*models.Node, []*models.ChannelEdgeInfo, []*models.ChannelEdgePolicy, error) {
+	nodeMap := make(map[string]*models.Node)
+	var edges []*models.ChannelEdgeInfo
+	var policies []*models.ChannelEdgePolicy
+	var nodes []*models.Node
+
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling ourData")
+		return nodes, edges, policies, globalCtx.Err()
+	default:
+		err := graphDB.ForEachNodeChannel(
+			ctx, lnwire.GossipVersion1,
+			route.Vertex(ourNode.PubKeyBytes), func(
+				channelEdgeInfo *models.ChannelEdgeInfo,
+				toPolicy *models.ChannelEdgePolicy,
+				fromPolicy *models.ChannelEdgePolicy) error {
+
+				if toPolicy == nil || fromPolicy == nil {
+					return nil
+				}
+				nodeMap[hex.EncodeToString(toPolicy.ToNode[:])] = &models.Node{
+					PubKeyBytes: toPolicy.ToNode,
+				}
+				edges = append(edges, channelEdgeInfo)
+				if toPolicy != nil {
+					policies = append(policies, toPolicy)
+				}
+				if fromPolicy != nil {
+					policies = append(policies, fromPolicy)
+				}
+				return nil
+			}, func() {})
+
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, node := range nodeMap {
+			nodes = append(nodes, node)
+		}
+		return nodes, edges, policies, nil
+	}
+}
+
+func putOurData(ctx context.Context, graphKV *graphdb.KVStore, node *models.Node, nodes []*models.Node,
+	edges []*models.ChannelEdgeInfo, policies []*models.ChannelEdgePolicy, log *Logger) error {
+
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling putOurData")
+		return globalCtx.Err()
+	default:
+		err := graphKV.SetSourceNode(ctx, node)
+		if err != nil {
+			return fmt.Errorf("graph.SetSourceNode(%x): %w", node.PubKeyBytes, err)
+		}
+		for _, n := range nodes {
+			err = graphKV.AddNode(ctx, n)
+			if err != nil {
+				return fmt.Errorf("graph.AddNode(%x): %w", n.PubKeyBytes, err)
+			}
+		}
+		for _, edge := range edges {
+			err = graphKV.AddChannelEdge(ctx, edge)
+			if err != nil && err != graphdb.ErrEdgeAlreadyExist {
+				return fmt.Errorf("graph.AddChannelEdge(%x): %w", edge.ChannelID, err)
+			}
+		}
+		for _, policy := range policies {
+			_, _, err = graphKV.UpdateEdgePolicy(ctx, policy)
+			if err != nil {
+				return fmt.Errorf("graph.UpdateEdgePolicy(): %w", err)
+			}
+		}
+		return nil
+	}
+}
+
+func hasSourceNode(tx *bbolt.Tx) bool {
+	nodes := tx.Bucket([]byte("graph-node"))
+	if nodes == nil {
+		return false
+	}
+	selfPub := nodes.Get([]byte("source"))
+	return selfPub != nil
+}
+
+func fileExists(filename string) bool {
+	info, err := os.Stat(filename)
+	if os.IsNotExist(err) {
+		return false
+	}
+	return !info.IsDir()
+}
+
+func initDirs(cacheDir string) {
+	os.MkdirAll(cacheDir+"/dgraph", 0777)
+	os.MkdirAll(cacheDir+"/usage", 0777)
+	os.MkdirAll(cacheDir+"/log", 0777)
+}
+
+func downloadPatch(cacheDir string, log *Logger, dgraphHash string, patchURL string) error {
+	patchPath := cacheDir + "/graph-patch"
+	log.Printf("Downloading patch for %s", dgraphHash)
+
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling downloadPatch")
+		return globalCtx.Err()
+	default:
+		out, err := os.Create(patchPath)
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		client := new(http.Client)
+		req, err := http.NewRequest("GET", patchURL+dgraphHash+"/graph-patch", nil)
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		req.Header.Add("Accept-Encoding", "br, gzip")
+		req = req.WithContext(globalCtx)
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		var reader io.Reader
+		switch resp.Header.Get("Content-Encoding") {
+		case "gzip":
+			reader, err = gzip.NewReader(resp.Body)
+			if err != nil {
+				log.Println(err.Error())
+				return err
+			}
+		case "br":
+			reader = brotli.NewReader(resp.Body)
+		default:
+			reader = resp.Body
+		}
+		if resp.StatusCode == 200 {
+			byteCt, err := io.Copy(out, reader)
+			log.Printf("%d bytes written for patch", byteCt)
+			fi, err := os.Stat(patchPath)
+			if err != nil {
+				return err
+			}
+			log.Printf("%d bytes on disk for patch", fi.Size())
+			if err != nil {
+				log.Println(err.Error())
+				return err
+			}
+			out.Close()
+			resp.Body.Close()
+			return nil
+		} else {
+			return errors.New("failed to download patch")
+		}
+	}
+}
+
+func downloadGraph(cacheDir string, dgraphPath string, log *Logger, breezURL string) error {
+	log.Println("Creating new dgraph")
+
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling downloadGraph")
+		return globalCtx.Err()
+	default:
+		out, err := os.Create(dgraphPath)
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		client := new(http.Client)
+		req, err := http.NewRequest("GET", breezURL, nil)
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		req.Header.Add("Accept-Encoding", "br, gzip")
+		req = req.WithContext(globalCtx)
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		var reader io.Reader
+		switch resp.Header.Get("Content-Encoding") {
+		case "gzip":
+			reader, err = gzip.NewReader(resp.Body)
+			if err != nil {
+				log.Println(err.Error())
+				return err
+			}
+		case "br":
+			reader = brotli.NewReader(resp.Body)
+		default:
+			reader = resp.Body
+		}
+		byteCt, err := io.Copy(out, reader)
+		log.Printf("%d bytes written", byteCt)
+		fi, err := os.Stat(dgraphPath)
+		if err != nil {
+			return err
+		}
+		log.Printf("%d bytes on disk", fi.Size())
+		if err != nil {
+			log.Println(err.Error())
+			return err
+		}
+		out.Close()
+		resp.Body.Close()
+		return nil
+	}
+}
+
+func GossipSync(serviceUrl string, cacheDir string, dataDir string, networkType string, isSqlite bool, callback Callback) {
+	var (
+		firstRun      bool
+		useDGraph     bool
+		dgraphPath    = cacheDir + "/dgraph/channel.db"
+		logPath       = cacheDir + "/log/speedloader.log"
+		usagePath     = cacheDir + "/usage/channel.db"
+		breezURL      = serviceUrl + "/mainnet/graph/graph-001d.db"
+		patchURL      = serviceUrl + "/mainnet/graph/"
+		checksumURL   = serviceUrl + "/mainnet/graph/MD5SUMS"
+		checksumValue string
+	)
+
+	initDirs(cacheDir)
+	log, err := NewLogger(logPath)
+	if err != nil {
+		callback.OnError(err)
+		return
+	}
+
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling GossipSync")
+		callback.OnError(globalCtx.Err())
+		return
+	default:
+		// check lastRun time, return early if we ran too recently
+		lastRunPath := cacheDir + "/lastrun"
+		if !fileExists(lastRunPath) {
+			os.Create(lastRunPath)
+			firstRun = true
+		}
+		lastRun, err := os.Stat(lastRunPath)
+		if err == nil {
+			modifiedTime := lastRun.ModTime()
+			now := time.Now()
+			diff := now.Sub(modifiedTime)
+			if !firstRun && diff.Hours() <= 24 {
+				// this is not the first run and
+				// we have run speedloader within the last 24h, abort
+				callback.OnResponse([]byte("skip_time_constraint"))
+				return
+			}
+		}
+		// checksum fetching
+		client := new(http.Client)
+		req, err := http.NewRequest("GET", checksumURL, nil)
+		if err != nil {
+			callback.OnError(err)
+			return
+		}
+		req = req.WithContext(globalCtx)
+		resp, err := client.Do(req)
+		if err != nil {
+			callback.OnError(err)
+			return
+		}
+		defer resp.Body.Close()
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				if err == io.EOF {
+					break
+				} else {
+					callback.OnError(err)
+					return
+				}
+			}
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				callback.OnError(errors.New("unexpected_checksum_line_fmt"))
+				return
+			}
+			filename := fields[1]
+			hash := fields[0]
+			if filename == "graph-001d.db" {
+				checksumValue = hash
+			}
+		}
+		// In light of the new incremental mode, I'm disabling this
+		// if networkType != "wifi" && networkType != "ethernet" {
+		// 	useDGraph = true
+		// }
+		if checksumValue != "" {
+			// we have a valid checksum
+			// do we have a file?
+			if fileExists(dgraphPath) {
+				log.Println("Found existing dgraph")
+				// first, calculate the md5sum of the file we have
+				var dgraphBytes []byte
+				md5h := md5.New()
+				fh, _ := os.Open(dgraphPath)
+				_, err = io.Copy(md5h, fh)
+				if err != nil {
+					callback.OnError(err)
+					return
+				}
+				defer fh.Close()
+				sum := md5h.Sum(nil)
+				calculatedChecksum := hex.EncodeToString(sum)
+				// Seek to beginning
+				_, err = fh.Seek(0, 0)
+				if err != nil {
+					callback.OnError(err)
+					return
+				}
+				dgraphBytes, err := ioutil.ReadAll(fh)
+				if err != nil {
+					callback.OnError(err)
+					return
+				}
+				defer fh.Close()
+				// bsdiff download attempt
+				err = downloadPatch(cacheDir, log, calculatedChecksum, patchURL)
+				if err == nil {
+					// patched graph checksum
+					patchPath := cacheDir + "/graph-patch"
+					patch, err := os.Open(patchPath)
+					patchBytes, err := ioutil.ReadAll(patch)
+					if err != nil {
+						callback.OnError(err)
+						return
+					}
+					patch.Close()
+					// apply patch
+					log.Println("Patching existing dgraph")
+					newGraph, err := bspatch.Bytes(dgraphBytes, patchBytes)
+					if err != nil {
+						callback.OnError(err)
+						return
+					}
+					err = ioutil.WriteFile(dgraphPath, newGraph, 0777)
+					if err != nil {
+						callback.OnError(err)
+						return
+					}
+					log.Println("Patched existing dgraph")
+					// Recalculate hash
+					md5h := md5.New()
+					ph, _ := os.Open(dgraphPath)
+					_, err = io.Copy(md5h, ph)
+					if err != nil {
+						callback.OnError(err)
+						return
+					}
+					defer ph.Close()
+					sum := md5h.Sum(nil)
+					calculatedChecksum = hex.EncodeToString(sum)
+				} else {
+					log.Printf("Patch failed: %s", err)
+				}
+
+				if checksumValue != calculatedChecksum {
+					// failed checksum check (existing file)
+					// unconditionally try to delete dgraph file and lastRun
+					log.Printf("Checksum for existing mismatch. Expected %s got %s, retrying download", checksumValue, calculatedChecksum)
+					os.Remove(dgraphPath)
+					os.Remove(lastRunPath)
+					if !useDGraph {
+						// checksum fetching
+						client := new(http.Client)
+						req, err := http.NewRequest("GET", checksumURL, nil)
+						if err != nil {
+							callback.OnError(err)
+							return
+						}
+						req = req.WithContext(globalCtx)
+						resp, err := client.Do(req)
+						if err != nil {
+							callback.OnError(err)
+							return
+						}
+						defer resp.Body.Close()
+						reader := bufio.NewReader(resp.Body)
+						for {
+							line, err := reader.ReadString('\n')
+							if err != nil {
+								if err == io.EOF {
+									break
+								} else {
+									callback.OnError(err)
+									return
+								}
+							}
+							fields := strings.Fields(line)
+							if len(fields) != 2 {
+								callback.OnError(errors.New("unexpected_checksum_line_fmt"))
+								return
+							}
+							filename := fields[1]
+							hash := fields[0]
+							if filename == "graph-001d.db" {
+								checksumValue = hash
+							}
+						}
+						// download retry
+						err = downloadGraph(cacheDir, dgraphPath, log, breezURL)
+						if err != nil {
+							callback.OnError(err)
+							return
+						}
+						// recalculate the md5sum of the retry downloaded file we have
+						fh, err := os.Open(dgraphPath)
+						if err != nil {
+							callback.OnError(err)
+							return
+						}
+						defer fh.Close()
+						md5h := md5.New()
+						_, err = io.Copy(md5h, fh)
+						if err != nil {
+							callback.OnError(err)
+							return
+						}
+						sum := md5h.Sum(nil)
+						calculatedChecksum = hex.EncodeToString(sum)
+						if checksumValue != calculatedChecksum {
+							// failed checksum check again
+							// unconditionally remove dgraph file and lastRun and give up
+							log.Printf("Checksum mismatch for redownload, expected %s got %s", checksumValue, calculatedChecksum)
+							os.Remove(dgraphPath)
+							os.Remove(lastRunPath)
+							callback.OnResponse([]byte("skip_checksum_failed"))
+							return
+						} else {
+							log.Printf("Checksum validated on redownload: %s", calculatedChecksum)
+							useDGraph = true
+						}
+					}
+				} else {
+					log.Printf("Checksum OK %s", calculatedChecksum)
+					// checksum matches
+					// now check modtime
+					info, err := os.Stat(dgraphPath)
+					// check the modified time on the existing downloaded channel.db, see if it is <= 48h old
+					if err == nil {
+						modifiedTime := info.ModTime()
+						now := time.Now()
+						diff := now.Sub(modifiedTime)
+						if diff.Hours() <= 48 {
+							// abort downloading the graph, we have a fresh-enough downloaded graph
+							useDGraph = true
+						}
+					}
+				}
+			}
+		}
+		// if the dgraph is not usable, download the graph
+		if !useDGraph {
+			// download the breez gossip database
+			err = downloadGraph(cacheDir, dgraphPath, log, breezURL)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			fh, err := os.Open(dgraphPath)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			defer fh.Close()
+			md5h := md5.New()
+			_, err = io.Copy(md5h, fh)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			sum := md5h.Sum(nil)
+			calculatedChecksum := hex.EncodeToString(sum)
+			if checksumValue != calculatedChecksum {
+				// failed checksum check (just downloaded file)
+				// unconditionally remove dgraph file and lastRun
+				if err != nil {
+					callback.OnError(err)
+					return
+				}
+				log.Printf("Checksum mismatch, expected %s got %s", checksumValue, calculatedChecksum)
+				os.Remove(dgraphPath)
+				os.Remove(lastRunPath)
+				callback.OnResponse([]byte("skip_checksum_failed"))
+				return
+			} else {
+				log.Printf("Checksum OK %s", calculatedChecksum)
+			}
+		}
+		// temporarily copy dgraph to usage dir
+		err = copyFile(dgraphPath, usagePath, log)
+		if err != nil {
+			callback.OnError(err)
+			return
+		}
+		defer os.Remove(usagePath)
+
+		// open dgraph.db as source (always bolt format)
+		sourceBackend, err := kvdb.GetBoltBackend(&kvdb.BoltBackendConfig{
+			DBPath:         cacheDir + "/usage",
+			DBFileName:     "channel.db",
+			NoFreelistSync: false,
+			DBTimeout:      kvdb.DefaultDBTimeout,
+			ReadOnly:       false,
+		})
+		if err != nil {
+			callback.OnError(err)
+			return
+		}
+		defer sourceBackend.Close()
+
+		if isSqlite {
+			// SQLite + native SQL path: migrate directly from
+			// the downloaded bolt dgraph into lnd.sqlite using
+			// the existing MigrateGraphToSQL logic.
+			log.Println("SQLite mode: migrating graph from bolt to native SQL")
+			graphDir := path.Join(dataDir, strings.Replace(directoryPattern, "{{network}}", "mainnet", -1))
+			lndSqlitePath := path.Join(graphDir, lncfg.SqliteNativeDBName)
+
+			sqliteStore, err := sqldb.NewSqliteStore(
+				&sqldb.SqliteConfig{
+					BusyTimeout: sqldb.DefaultSqliteBusyTimeout,
+					PragmaOptions: []string{
+						"temp_store=memory",
+					},
+				},
+				lndSqlitePath,
+			)
+			if err != nil {
+				callback.OnError(fmt.Errorf("failed to open lnd.sqlite: %w", err))
+				return
+			}
+			defer sqliteStore.Close()
+
+			// Run schema migrations to ensure graph tables exist.
+			migrations := sqldb.GetMigrations()
+			err = sqliteStore.ApplyAllMigrations(globalCtx, migrations)
+			if err != nil {
+				callback.OnError(fmt.Errorf("failed to run migrations: %w", err))
+				return
+			}
+
+			baseDB := sqliteStore.GetBaseDB()
+			queryCfg := sqldb.DefaultSQLiteConfig()
+			migCfg := &graphmig.SQLStoreConfig{
+				ChainHash: *chaincfg.MainNetParams.GenesisHash,
+				QueryCfg:  queryCfg,
+			}
+
+			// Run the migration within a transaction.
+			tx, err := baseDB.DB.BeginTx(globalCtx, nil)
+			if err != nil {
+				callback.OnError(fmt.Errorf("failed to begin tx: %w", err))
+				return
+			}
+			defer tx.Rollback()
+
+			queries := migsqlc.New(tx)
+			err = graphmig.MigrateGraphToSQL(
+				globalCtx, migCfg, sourceBackend, queries,
+				func(o *graphmig.MigrateGraphToSQLOpts) {
+					o.SkipSourceNode = true
+				},
+			)
+			if err != nil {
+				callback.OnError(fmt.Errorf("graph migration failed: %w", err))
+				return
+			}
+
+			if err := populatePreferredGraphLookups(globalCtx, tx); err != nil {
+				callback.OnError(fmt.Errorf("preferred graph lookup population failed: %w", err))
+				return
+			}
+
+			if err := tx.Commit(); err != nil {
+				callback.OnError(fmt.Errorf("failed to commit graph migration: %w", err))
+				return
+			}
+
+			log.Println("SQLite graph migration completed successfully")
+		} else {
+			// Bolt path: merge downloaded graph into channel.db
+			// using existing bbolt bucket copy logic.
+			dchanDB, err := channeldb.CreateWithBackend(sourceBackend)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			defer dchanDB.Close()
+
+			sourceGraphKV, err := graphdb.NewKVStore(sourceBackend)
+			log.Printf("Created source graphdb KVStore, err: %v", err)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			sourceDB, err := bdb.UnderlineDB(dchanDB.Backend)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+
+			service, release, err := serviceRefCounter.Get(
+				func() (interface{}, refReleaseFunc, error) {
+					chanDB, graphDB, rel, err := newService(dataDir, log)
+					if err != nil {
+						return nil, nil, err
+					}
+					return struct {
+						chanDB  *channeldb.DB
+						graphDB *graphdb.ChannelGraph
+					}{chanDB, graphDB}, rel, nil
+				},
+			)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			defer release()
+			serviceStruct := service.(struct {
+				chanDB  *channeldb.DB
+				graphDB *graphdb.ChannelGraph
+			})
+			destDB := serviceStruct.chanDB
+			destGraphDB := serviceStruct.graphDB
+
+			extractPathElements := func(bytesPath [][]byte, key []byte) []string {
+				var path []string
+				for _, b := range bytesPath {
+					path = append(path, string(b))
+				}
+				return append(path, string(key))
+			}
+			ourNode, err := ourNode(globalCtx, destGraphDB)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			kvdbTx, err := destDB.BeginReadWriteTx()
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			boltTx, err := bdb.UnderlineTX(kvdbTx)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			defer boltTx.Rollback()
+			if ourNode == nil && hasSourceNode(boltTx) {
+				callback.OnError(err)
+				return
+			}
+			if ourNode != nil {
+				channelNodes, channels, policies, err := ourData(globalCtx, destGraphDB, ourNode, log)
+				if err != nil {
+					callback.OnError(err)
+					return
+				}
+				if err := putOurData(globalCtx, sourceGraphKV, ourNode, channelNodes, channels, policies, log); err != nil {
+					callback.OnError(err)
+					return
+				}
+			}
+			for b := range bucketsToCopy {
+				if err := boltTx.DeleteBucket([]byte(b)); err != nil && err != bbolt.ErrBucketNotFound {
+					callback.OnError(err)
+					return
+				}
+			}
+			err = merge(boltTx, sourceDB,
+				func(keyPath [][]byte, k []byte, v []byte) bool {
+					pathElements := extractPathElements(keyPath, k)
+					_, shouldCopy := bucketsToCopy[pathElements[0]]
+					return !shouldCopy
+				}, log)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+			callback.OnResponse([]byte(fmt.Sprintf("dl=%t,done_commit_err=%v", !useDGraph, boltTx.Commit())))
+		}
+
+		// update the lastrun modified time
+		now := time.Now()
+		if !fileExists(lastRunPath) {
+			_, err = os.Create(lastRunPath)
+			if err != nil {
+				callback.OnError(err)
+				return
+			}
+		}
+		err = os.Chtimes(lastRunPath, now, now)
+		if err != nil {
+			callback.OnError(err)
+			return
+		}
+		log.Printf("Done")
+		if isSqlite {
+			callback.OnResponse([]byte(fmt.Sprintf("dl=%t,sqlite=true", !useDGraph)))
+		}
+	}
+}
+
+func CancelGossipSync() {
+	cancelGlobal()
+}
+
+func copyFile(srcPath, destPath string, log *Logger) error {
+	select {
+	case <-globalCtx.Done():
+		// Global context cancelled, return early
+		log.Println("Cancelling copyFile")
+		return globalCtx.Err()
+	default:
+		srcFile, err := os.Open(srcPath)
+		if err != nil {
+			return err
+		}
+		defer srcFile.Close()
+		destFile, err := os.Create(destPath)
+		if err != nil {
+			return err
+		}
+		defer destFile.Close()
+		_, err = io.Copy(destFile, srcFile)
+		if err != nil {
+			return err
+		}
+		err = destFile.Sync()
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+}
+
+// refCreateFunc is the factory function for referenceCountable.
+type refCreateFunc func() (interface{}, refReleaseFunc, error)
+
+// refReleaseFunc releases a referenceCountable instance.
+type refReleaseFunc func() error
+
+// referenceCountable handles reference counting of a shared instance.
+type referenceCountable struct {
+	mu       sync.Mutex
+	instance interface{}
+	refCount int32
+	release  refReleaseFunc
+}
+
+func (r *referenceCountable) Get(create refCreateFunc) (interface{}, refReleaseFunc, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refCount == 0 {
+		var err error
+		r.instance, r.release, err = create()
+		if err != nil {
+			if r.release != nil {
+				_ = r.release()
+			}
+			return nil, nil, err
+		}
+	}
+	r.refCount++
+	return r.instance, r.Release, nil
+}
+
+func (r *referenceCountable) Release() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refCount == 0 {
+		return errors.New("can't release, refcount is zero")
+	}
+
+	r.refCount--
+	if r.refCount == 0 {
+		return r.release()
+	}
+	return nil
+}
+
+// populatePreferredGraphLookups refreshes the graph_preferred_nodes and
+// graph_preferred_channels tables introduced in migration 000016 after
+// graphmig.MigrateGraphToSQL writes directly to graph_nodes, graph_channels,
+// and graph_channel_policies.
+func populatePreferredGraphLookups(ctx context.Context, tx *sql.Tx) error {
+	const populateNodes = `
+INSERT INTO graph_preferred_nodes (pub_key, node_id)
+SELECT sub.pub_key, sub.node_id
+FROM (
+    SELECT
+        n.pub_key,
+        n.id AS node_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY n.pub_key
+            ORDER BY
+                (COALESCE(length(n.signature), 0) > 0) DESC,
+                n.version DESC
+        ) AS rn
+    FROM graph_nodes n
+) sub
+WHERE sub.rn = 1
+ON CONFLICT (pub_key) DO UPDATE SET node_id = EXCLUDED.node_id
+WHERE graph_preferred_nodes.node_id <> EXCLUDED.node_id;
+`
+	if _, err := tx.ExecContext(ctx, populateNodes); err != nil {
+		return fmt.Errorf("populate graph_preferred_nodes: %w", err)
+	}
+
+	const populateChannels = `
+INSERT INTO graph_preferred_channels (scid, channel_id)
+SELECT sub.scid, sub.channel_id
+FROM (
+    SELECT
+        c.scid,
+        c.id AS channel_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY c.scid
+            ORDER BY
+                EXISTS (
+                    SELECT 1 FROM graph_channel_policies p
+                    WHERE p.channel_id = c.id
+                      AND p.version = c.version
+                ) DESC,
+                c.version DESC
+        ) AS rn
+    FROM graph_channels c
+) sub
+WHERE sub.rn = 1
+ON CONFLICT (scid) DO UPDATE SET channel_id = EXCLUDED.channel_id
+WHERE graph_preferred_channels.channel_id <> EXCLUDED.channel_id;
+`
+	if _, err := tx.ExecContext(ctx, populateChannels); err != nil {
+		return fmt.Errorf("populate graph_preferred_channels: %w", err)
+	}
+
+	return nil
+}

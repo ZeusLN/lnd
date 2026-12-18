@@ -187,6 +187,10 @@ linters:
         # The sqldb/v2 module uses a fork of golang-migrate with custom
         # functionality that is not yet available upstream.
         - github.com/golang-migrate/migrate/v4
+        - github.com/btcsuite/btcwallet/walletdb
+        - github.com/BoltzExchange/boltz-client/v2
+        - github.com/lightninglabs/chantools
+        - github.com/lightninglabs/lightning-terminal
       replace-local: true
 
     gosec:
